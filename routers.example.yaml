@@ -1,0 +1,31 @@
+# MikroTik router logins for the network weathermap.
+# Copy this file to routers.yaml and fill in real credentials.
+#
+#   cp routers.example.yaml routers.yaml
+#
+# Each entry is one RouterOS device reachable over the REST API
+# (RouterOS v7+ with the 'www-ssl' or 'www' service enabled).
+
+# Optional global defaults applied to every router unless overridden per-device.
+defaults:
+  scheme: https        # https (www-ssl) or http (www)
+  port: 443            # 443 for https, 80 for http
+  verify_tls: false    # most home routers use a self-signed cert
+  # Link capacity used to scale link colors when the port speed
+  # can't be auto-detected, in bits/sec. 1 Gbit default.
+  default_capacity_bps: 1000000000
+
+routers:
+  - name: gateway          # label shown on the map
+    host: 192.168.88.1     # IP or hostname
+    user: weathermap       # read-only user recommended
+    password: "CHANGEME"
+    # Optional overrides:
+    # scheme: https
+    # port: 443
+    # verify_tls: false
+
+  - name: switch-core
+    host: 192.168.88.2
+    user: weathermap
+    password: "CHANGEME"

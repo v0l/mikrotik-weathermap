@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MikroTik Network Weathermap</title>
+<style>
+  :root{
+    --bg:#0b0f17; --panel:#121826; --line:#1f2937;
+    --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
+    font:14px/1.4 ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:10px 16px;
+    border-bottom:1px solid var(--line);background:var(--panel)}
+  header h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px}
+  header .status{color:var(--muted);font-size:12px}
+  header .spacer{flex:1}
+  header button{background:#1e293b;color:var(--text);border:1px solid var(--line);
+    border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer}
+  header button:hover{background:#273449}
+  .legend{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+  .legend .bar{width:160px;height:10px;border-radius:5px;
+    background:linear-gradient(90deg,#22c55e,#84cc16,#eab308,#f97316,#ef4444)}
+  #map{display:block;width:100vw;height:calc(100vh - 49px)}
+  .node-label{font:600 12px ui-sans-serif,system-ui;fill:var(--text);
+    paint-order:stroke;stroke:#0b0f17;stroke-width:3px;pointer-events:none}
+  .node-glyph{font:600 14px ui-sans-serif,system-ui;fill:var(--text);
+    pointer-events:none}
+  .link-label{font:11px ui-monospace,monospace;fill:#cbd5e1;
+    paint-order:stroke;stroke:#0b0f17;stroke-width:3px;pointer-events:none}
+  .tooltip{position:fixed;pointer-events:none;background:#0f172a;
+    border:1px solid var(--line);border-radius:8px;padding:8px 10px;
+    font-size:12px;max-width:280px;display:none;z-index:10;
+    box-shadow:0 8px 24px rgba(0,0,0,.5)}
+  .tooltip b{color:var(--accent)}
+  .pill{display:inline-block;padding:1px 7px;border-radius:999px;
+    font-size:11px;background:#1e293b}
+  .node circle{cursor:grab}
+  .node.dragging circle{cursor:grabbing}
+</style>
+</head>
+<body>
+<header>
+  <h1>🌐 MikroTik Network Weathermap</h1>
+  <span class="status" id="status">connecting…</span>
+  <div class="spacer"></div>
+  <button id="recenter">Re-center</button>
+  <div class="legend">
+    <span>0%</span><div class="bar"></div><span>100%</span>
+  </div>
+</header>
+<svg id="map"></svg>
+<div class="tooltip" id="tip"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<script>
+const tip = document.getElementById("tip");
+const statusEl = document.getElementById("status");
+
+function fmtbps(b){
+  if(b>=1e9) return (b/1e9).toFixed(2)+" Gbps";
+  if(b>=1e6) return (b/1e6).toFixed(1)+" Mbps";
+  if(b>=1e3) return (b/1e3).toFixed(0)+" Kbps";
+  return Math.round(b)+" bps";
+}
+// utilization -> green→yellow→red
+const utilScale = d3.scaleLinear()
+  .domain([0,.4,.6,.8,1])
+  .range(['#22c55e','#84cc16','#eab308','#f97316','#ef4444'])
+  .clamp(true).interpolate(d3.interpolateRgb);
+const utilColor = u => utilScale(u||0);
+
+function nodeColor(n){
+  if(n.kind==="router") return n.online===false?"#7f1d1d":"#1d4ed8";
+  if(n.kind==="neighbor") return "#334155";
+  return "#1e293b";
+}
+const nodeRadius = n => n.kind==="router" ? 26 : 14;
+
+// --------------------------------------------------------------------------- //
+// D3 setup
+// --------------------------------------------------------------------------- //
+const svg = d3.select("#map");
+let W = svg.node().clientWidth, H = svg.node().clientHeight;
+
+// arrow / glow defs
+const defs = svg.append("defs");
+defs.append("filter").attr("id","glow")
+  .html('<feGaussianBlur stdDeviation="2.5" result="b"/>'+
+        '<feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>');
+
+// zoomable container
+const root = svg.append("g");
+const linkLayer  = root.append("g").attr("class","links");
+const labelLayer = root.append("g").attr("class","link-labels");
+const nodeLayer  = root.append("g").attr("class","nodes");
+
+const zoom = d3.zoom().scaleExtent([0.2, 4])
+  .on("zoom", e => root.attr("transform", e.transform));
+svg.call(zoom);
+document.getElementById("recenter").onclick = () =>
+  svg.transition().duration(500).call(zoom.transform, d3.zoomIdentity);
+
+// persistent data arrays (mutated in place so positions survive re-polls)
+let nodes = [];
+let links = [];
+const nodeById = new Map();
+
+// force simulation
+const sim = d3.forceSimulation(nodes)
+  .force("charge", d3.forceManyBody().strength(-650).distanceMax(600))
+  .force("link", d3.forceLink(links).id(d=>d.id)
+      .distance(l => l.kind==="managed" ? 260 : 180).strength(0.4))
+  .force("collide", d3.forceCollide(d=>nodeRadius(d)+26))
+  .force("center", d3.forceCenter(W/2, H/2))
+  .force("x", d3.forceX(W/2).strength(0.04))
+  .force("y", d3.forceY(H/2).strength(0.04))
+  .on("tick", ticked);
+
+// --------------------------------------------------------------------------- //
+// data merge (preserve node objects & positions across polls)
+// --------------------------------------------------------------------------- //
+function ingest(state){
+  const seen = new Set();
+  for(const n of state.nodes){
+    seen.add(n.id);
+    const existing = nodeById.get(n.id);
+    if(existing) Object.assign(existing, n);
+    else{
+      const fresh = {...n,
+        x: W/2 + (Math.random()-.5)*200,
+        y: H/2 + (Math.random()-.5)*200};
+      nodeById.set(n.id, fresh);
+      nodes.push(fresh);
+    }
+  }
+  // drop vanished nodes
+  for(let i=nodes.length-1;i>=0;i--){
+    if(!seen.has(nodes[i].id)){ nodeById.delete(nodes[i].id); nodes.splice(i,1); }
+  }
+  // rebuild links by id (force layout mutates source/target into objects)
+  links.length = 0;
+  for(const l of state.links){
+    if(nodeById.has(l.source) && nodeById.has(l.target)) links.push({...l});
+  }
+
+  // Only reheat the simulation when the *topology* actually changes.
+  // Plain traffic updates every poll must not relayout (that's the "jumping").
+  const sig = nodes.map(n=>n.id).sort().join(",")+"|"+
+    links.map(l=>l.source+">"+l.target).sort().join(",");
+  const changed = sig !== ingest._sig;
+  ingest._sig = sig;
+
+  sim.nodes(nodes);
+  sim.force("link").links(links);
+  if(changed) sim.alpha(0.5).restart();
+  draw();
+  ticked();   // refresh link geometry against current positions
+
+  const t = new Date(state.updated*1000);
+  statusEl.textContent =
+    `${state.nodes.filter(n=>n.kind==='router').length} routers · `+
+    `${links.length} links · updated ${t.toLocaleTimeString()} · `+
+    `poll ${state.interval}s`;
+}
+
+// --------------------------------------------------------------------------- //
+// render with d3 data joins
+// --------------------------------------------------------------------------- //
+let linkSel, labelSel, nodeSel;
+
+function draw(){
+  // links
+  linkSel = linkLayer.selectAll("line").data(links, d=>d.source+"|"+d.target+"|"+d.iface)
+    .join("line")
+      .attr("stroke-linecap","round")
+      .on("mousemove", (e,l)=>showTip(e,
+        `<b>${labelOf(l.source)} ↔ ${labelOf(l.target)}</b>`+
+        (l.members>1?` <span class="pill">bond · ${l.members} links</span>`:"")+
+        `<br>port: ${l.iface||'—'}${l.peer_iface?' ↔ '+l.peer_iface:''}<br>`+
+        `▼ rx ${fmtbps(l.rx_bps)} &nbsp; ▲ tx ${fmtbps(l.tx_bps)}<br>`+
+        `cap ${fmtbps(l.capacity)} · <b>${((l.util||0)*100).toFixed(1)}%</b>`))
+      .on("mouseleave", hideTip);
+  linkSel
+      .attr("stroke", d=>utilColor(d.util))
+      .attr("stroke-width", d=>2+Math.min(10,(d.util||0)*10))
+      .attr("stroke-dasharray", d=>d.stale?"6 5":null)
+      .attr("stroke-opacity", d=>d.stale?0.4:(d.running?0.95:0.3));
+
+  // link labels
+  labelSel = labelLayer.selectAll("text").data(
+      links.filter(l=>Math.max(l.rx_bps,l.tx_bps)>2000),
+      d=>d.source+"|"+d.target+"|"+d.iface)
+    .join("text")
+      .attr("class","link-label").attr("text-anchor","middle")
+      .text(d=>fmtbps(Math.max(d.rx_bps,d.tx_bps)));
+
+  // nodes
+  nodeSel = nodeLayer.selectAll("g.node").data(nodes, d=>d.id)
+    .join(enter=>{
+      const g = enter.append("g").attr("class","node");
+      g.append("circle").attr("stroke","#0b0f17").attr("stroke-width",3);
+      g.append("text").attr("class","node-glyph").attr("text-anchor","middle")
+        .attr("dominant-baseline","central");
+      g.append("text").attr("class","node-label").attr("text-anchor","middle");
+      g.on("mousemove",(e,n)=>showTip(e,
+          `<b>${n.label}</b> <span class="pill">${n.kind}</span>`+
+          (n.model?`<br>${n.model}`:'')+
+          (n.error?`<br><span style="color:#f87171">${n.error}</span>`:
+            n.online===false?'<br>offline':'')))
+       .on("mouseleave",hideTip)
+       .call(drag(sim));
+      return g;
+    });
+  nodeSel.select("circle")
+      .attr("r", nodeRadius)
+      .attr("fill", nodeColor)
+      .attr("filter", d=>d.kind==="router"?"url(#glow)":null);
+  nodeSel.select(".node-glyph").text(d=>d.kind==="router"?"⬡":"");
+  nodeSel.select(".node-label")
+      .attr("y", d=>nodeRadius(d)+14)
+      .text(d=>d.label||d.id);
+}
+
+const labelOf = ref => (typeof ref==="object"?ref:nodeById.get(ref)||{}).label || ref;
+
+function ticked(){
+  if(linkSel) linkSel
+      .attr("x1",d=>d.source.x).attr("y1",d=>d.source.y)
+      .attr("x2",d=>d.target.x).attr("y2",d=>d.target.y);
+  if(labelSel) labelSel
+      .attr("x",d=>(d.source.x+d.target.x)/2)
+      .attr("y",d=>(d.source.y+d.target.y)/2);
+  if(nodeSel) nodeSel.attr("transform",d=>`translate(${d.x},${d.y})`);
+}
+
+// --------------------------------------------------------------------------- //
+// drag
+// --------------------------------------------------------------------------- //
+function drag(sim){
+  return d3.drag()
+    .on("start",(e,d)=>{ if(!e.active) sim.alphaTarget(0.3).restart();
+        d.fx=d.x; d.fy=d.y; e.sourceEvent.target.closest(".node").classList.add("dragging"); })
+    .on("drag",(e,d)=>{ d.fx=e.x; d.fy=e.y; })
+    .on("end",(e,d)=>{ if(!e.active) sim.alphaTarget(0);
+        d.fx=null; d.fy=null; e.sourceEvent.target.closest(".node").classList.remove("dragging"); });
+}
+
+// --------------------------------------------------------------------------- //
+// tooltip
+// --------------------------------------------------------------------------- //
+function showTip(e,html){tip.innerHTML=html;tip.style.display="block";
+  tip.style.left=(e.clientX+14)+"px";tip.style.top=(e.clientY+14)+"px";}
+function hideTip(){tip.style.display="none";}
+
+// --------------------------------------------------------------------------- //
+// loops
+// --------------------------------------------------------------------------- //
+async function poll(){
+  try{
+    const r = await fetch("/api/state",{cache:"no-store"});
+    ingest(await r.json());
+  }catch(e){ statusEl.textContent="connection error: "+e.message; }
+}
+
+window.addEventListener("resize",()=>{
+  W = svg.node().clientWidth; H = svg.node().clientHeight;
+  sim.force("center", d3.forceCenter(W/2,H/2));
+  sim.force("x", d3.forceX(W/2).strength(0.04));
+  sim.force("y", d3.forceY(H/2).strength(0.04));
+  sim.alpha(0.3).restart();
+});
+
+poll();
+setInterval(poll, 3000);
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+services:
+  weathermap:
+    build: .
+    # Or use the prebuilt image:
+    # image: ghcr.io/v0l/mikrotik-weathermap:latest
+    container_name: mikrotik-weathermap
+    restart: unless-stopped
+    ports:
+      - "8088:8088"
+    volumes:
+      # Mount your routers.yaml into /config
+      - ./routers.yaml:/config/routers.yaml:ro
+    command: ["--config", "/config/routers.yaml", "--interval", "5"]
