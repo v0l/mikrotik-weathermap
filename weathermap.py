@@ -170,6 +170,7 @@ class Poller:
         self.lock = threading.Lock()
         self.prev = {}            # (router, ifname) -> (rx, tx, ts)
         self.link_cache = {}      # link-key -> {"link": dict, "ts": float}
+        self._bond_comment = {}   # (node_id, bond) -> comment
         self.state = {"nodes": [], "links": [], "updated": 0, "interval": interval}
 
     def start(self):
@@ -213,14 +214,17 @@ class Poller:
 
         # port -> bond name (so member links can be collapsed into one bondX)
         port_to_bond = {}     # (node_id, portname) -> bond name
+        bond_comment = {}     # (node_id, bond name) -> comment
         for rname, (r, interfaces, ethernet, rates, bonds, neighbors) in per_router_data.items():
             node_id = f"r:{rname}"
             for bd in bonds:
                 if not isinstance(bd, dict):
                     continue
                 bname = bd.get("name")
+                bond_comment[(node_id, bname)] = (bd.get("comment") or "").strip()
                 for s in [p.strip() for p in (bd.get("slaves") or "").split(",") if p.strip()]:
                     port_to_bond[(node_id, s)] = bname
+        self._bond_comment = bond_comment
 
         # --- Index physical ports and their neighbors ---------------------- #
         # Topology is derived from PHYSICAL ethernet ports only. Logical
@@ -292,6 +296,10 @@ class Poller:
                        or r.default_capacity_bps)
                 util = max(rx_bps, tx_bps) / cap if cap else 0.0
 
+                # prefer the interface comment as the human label
+                comment = (itf.get("comment") or e.get("comment") or "").strip()
+                disp = comment or ifname
+
                 pk = (node_id, ifname)
                 own_mac = port_own_mac.get(pk, "")
                 # find a managed peer that mutually sees us
@@ -315,7 +323,7 @@ class Poller:
                         "rx_bps": rx_bps, "tx_bps": tx_bps,
                         "capacity": cap, "util": util,
                         "running": running, "members": 1,
-                        "kind": "managed",
+                        "kind": "managed", "desc": comment,
                         "local_bond": port_to_bond.get(pk),
                         "remote_bond": port_to_bond.get((rnode, rif)),
                     })
@@ -338,7 +346,7 @@ class Poller:
                     # connected physical port with no usable neighbor -> stub,
                     # shown even at zero traffic so ports don't flicker away
                     target_id = f"s:{rname}:{ifname}"
-                    nodes[target_id] = {"id": target_id, "label": ifname,
+                    nodes[target_id] = {"id": target_id, "label": disp,
                                         "kind": "stub", "online": True}
 
                 links.append({
@@ -347,7 +355,7 @@ class Poller:
                     "rx_bps": rx_bps, "tx_bps": tx_bps,
                     "capacity": cap, "util": util,
                     "running": running, "members": 1,
-                    "kind": "edge",
+                    "kind": "edge", "desc": comment,
                 })
 
         # collapse bonded member links into a single bondX link
@@ -359,8 +367,7 @@ class Poller:
             self.state = {"nodes": list(nodes.values()), "links": links,
                           "updated": now, "interval": self.interval}
 
-    @staticmethod
-    def _bundle_bonds(links):
+    def _bundle_bonds(self, links):
         """Merge managed links whose ports belong to the same bond into one."""
         from collections import defaultdict
         groups = defaultdict(list)
@@ -387,14 +394,17 @@ class Poller:
             # 2x10G = 20G). Utilization is measured against the bond speed.
             cap = sum(m["capacity"] for m in members)
             first = members[0]
+            bname = first.get("local_bond") or bond
+            desc = self._bond_comment.get((first["source"], bname), "")
             passthrough.append({
                 "source": first["source"], "target": first["target"],
-                "iface": first.get("local_bond") or bond,
+                "iface": bname,
                 "peer_iface": first.get("remote_bond") or "",
                 "rx_bps": rx, "tx_bps": tx, "capacity": cap,
                 "util": (max(rx, tx) / cap) if cap else 0.0,
                 "running": any(m["running"] for m in members),
                 "members": len(members), "kind": "managed",
+                "desc": desc,
             })
         return passthrough
 

@@ -179,6 +179,7 @@ function draw(){
       .on("mousemove", (e,l)=>showTip(e,
         `<b>${labelOf(l.source)} ↔ ${labelOf(l.target)}</b>`+
         (l.members>1?` <span class="pill">bond · ${l.members} links</span>`:"")+
+        (l.desc?`<br><span style="color:#38bdf8">${l.desc}</span>`:"")+
         `<br>port: ${l.iface||'—'}${l.peer_iface?' ↔ '+l.peer_iface:''}<br>`+
         `▼ rx ${fmtbps(l.rx_bps)} &nbsp; ▲ tx ${fmtbps(l.tx_bps)}<br>`+
         `cap ${fmtbps(l.capacity)} · <b>${((l.util||0)*100).toFixed(1)}%</b>`))
